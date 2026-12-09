@@ -1,15 +1,19 @@
 """Carga institucional idempotente: fuentes, histórico, matrices y cortes reales."""
 import csv
 import json
-from decimal import Decimal
+from contextlib import ExitStack
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 import re
+from uuid import uuid4
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Max
 
 from areas.models import Area
@@ -34,7 +38,13 @@ def preparar(directorio, corte):
         if numero in fuentes:
             raise ValidationError(f"Hay más de un archivo para FR-GDS-{numero}. Seleccione una sola versión.")
         contenido = path.read_bytes()
-        fuentes[numero] = {"path": path, "sha": sha256(contenido).hexdigest(), "bytes": contenido, "hojas": leer_libro(path)}
+        try:
+            hojas = leer_libro(BytesIO(contenido), leer_fechas=numero == "27")
+        except (BadZipFile, ParseError, KeyError, IndexError, TypeError, ValueError) as error:
+            raise ValidationError(f"No se pudo leer el libro de Excel {path.name}.") from error
+        if not hojas:
+            raise ValidationError(f"El libro de Excel {path.name} no contiene hojas.")
+        fuentes[numero] = {"path": path, "sha": sha256(contenido).hexdigest(), "bytes": contenido, "hojas": hojas}
     if set(fuentes) != set(TITULOS):
         raise ValidationError("Se requieren los seis formatos FR-GDS-11, 14, 20, 21, 27 y 28.")
     hojas = {s["nombre"]: s["celdas"] for s in fuentes["27"]["hojas"]}
@@ -85,8 +95,11 @@ def _criterios(fr20, actor, motivo):
     if version:
         return version
     celdas = fr20.contenido[0]["celdas"]
-    pesos = [Decimal(celdas[f"{col}6"]) * 100 for col in "FGHI"]
-    if sum(pesos) != 100:
+    try:
+        pesos = [Decimal(celdas[f"{col}6"]) * 100 for col in "FGHI"]
+    except (KeyError, InvalidOperation) as error:
+        raise ValidationError("El FR-GDS-20 debe contener pesos numéricos en las celdas F6 a I6.") from error
+    if any(not peso.is_finite() for peso in pesos) or sum(pesos) != 100:
         raise ValidationError("Los pesos del FR-GDS-20 no suman 100 %.")
     numero = (VersionCriterios.objects.aggregate(n=Max("numero"))["n"] or 0) + 1
     version = VersionCriterios.objects.create(numero=numero, notas=f"Criterios del archivo institucional SHA-256 {fr20.sha256}; revisión y publicación por administración.")
@@ -127,25 +140,96 @@ def reglas_desde_formulas(fr14, fr20, *, actor, motivo):
     return sorted(cambios)
 
 
-@transaction.atomic
-def cargar(fuentes, corte, *, actor, motivo):
+def _ruta_privada(huella):
+    # Cada intento es dueño de sus nuevas rutas, también al reparar una copia perdida.
+    return f"formatos_institucionales/{huella}-{uuid4().hex}.xlsx"
+
+
+def _copia_pendiente(fuente, nueva):
+    destino = Path(settings.MEDIA_ROOT) / fuente.archivo.name
+    if nueva:
+        return destino
+    try:
+        huella = sha256(destino.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        fuente.archivo = _ruta_privada(fuente.sha256)
+        fuente.save(update_fields=["archivo"])
+        return Path(settings.MEDIA_ROOT) / fuente.archivo.name
+    if huella != fuente.sha256:
+        raise ValidationError("La copia privada de un formato tiene una huella distinta.")
+    return None
+
+
+def cargar(fuentes, corte, *, actor, motivo, verificar=False):
     _exigir_admin(actor)
     _exigir_motivo(motivo)
-    resultado = {"formatos_nuevos": 0, "compras_historicas_nuevas": 0, "elegibles_historicos_nuevos": 0, "areas_nuevas": 0, "series_nuevas": 0}
+    # La limpieza abarca los errores de escritura y los del commit.
+    with ExitStack() as limpieza:
+        with transaction.atomic(durable=not verificar):
+            resultado, copias = _cargar_datos(fuentes, corte, actor=actor, motivo=motivo)
+            if verificar:
+                connection.check_constraints()
+                transaction.set_rollback(True)
+            else:
+                for destino, contenido in copias:
+                    destino.parent.mkdir(parents=True, exist_ok=True)
+                    with destino.open("xb") as archivo:
+                        limpieza.callback(destino.unlink, missing_ok=True)
+                        archivo.write(contenido)
+        limpieza.pop_all()
+    return resultado
+
+
+def _normalizar_fechas_historicas(fuente, hojas, *, actor, motivo):
+    if fuente.contenido == hojas:
+        return 0
+    originales = {(fila["hoja"], fila["fila"]): fila["fecha_comite"]
+                  for fila in compras_historicas(hojas, normalizar_fechas=False)}
+    fechas = {(fila["hoja"], fila["fila"]): fila["fecha_comite"] for fila in compras_historicas(hojas)
+              if fila["fecha_comite"] != originales[(fila["hoja"], fila["fila"])]}
+    cambios = []
+    if fechas:
+        filas = CompraHistorica.objects.filter(fuente=fuente).only("hoja", "fila", "fecha_comite")
+        for fila in filas.iterator(chunk_size=300):
+            clave = (fila.hoja, fila.fila)
+            if clave in fechas and fila.fecha_comite in ("", originales[clave]):
+                fila.fecha_comite = fechas[clave]
+                cambios.append(fila)
+        if cambios:
+            CompraHistorica.objects.bulk_update(cambios, ["fecha_comite"], batch_size=300)
+            registrar("fuente.fechas_comite_normalizadas", actor=actor, objeto=fuente,
+                      motivo=motivo, nuevo={"filas_actualizadas": len(cambios)})
+    fuente.contenido = hojas
+    fuente.save(update_fields=["contenido"])
+    return len(cambios)
+
+
+def _cargar_datos(fuentes, corte, *, actor, motivo):
+    resultado = {"formatos_nuevos": 0, "compras_historicas_nuevas": 0, "compras_historicas_fechas_actualizadas": 0,
+                 "elegibles_historicos_nuevos": 0, "areas_nuevas": 0, "series_nuevas": 0}
     registros = {}
-    for numero, datos in fuentes.items():
-        ruta = Path("formatos_institucionales") / f"{datos['sha']}.xlsx"
-        destino = Path(settings.MEDIA_ROOT) / ruta
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        if destino.exists() and sha256(destino.read_bytes()).hexdigest() != datos["sha"]:
-            raise ValidationError("La copia privada de un formato tiene una huella distinta.")
-        if not destino.exists():
-            destino.write_bytes(datos["bytes"])
-        fuente, nueva = FormatoInstitucional.objects.get_or_create(sha256=datos["sha"], defaults={
-            "codigo": f"FR-GDS-{numero}", "titulo": TITULOS[numero], "nombre_original": datos["path"].name,
-            "archivo": ruta.as_posix(), "contenido": datos["hojas"], "resumen": {"hojas": len(datos["hojas"])}})
+    copias = {}
+    for numero, datos in sorted(fuentes.items()):
+        fuente, nueva = FormatoInstitucional.objects.select_for_update().get_or_create(
+            sha256=datos["sha"],
+            defaults={
+                "codigo": f"FR-GDS-{numero}",
+                "titulo": TITULOS[numero],
+                "nombre_original": datos["path"].name,
+                "archivo": _ruta_privada(datos["sha"]),
+                "contenido": datos["hojas"],
+                "resumen": {"hojas": len(datos["hojas"])},
+            },
+        )
         registros[numero] = fuente
+        if fuente.sha256 not in copias:
+            destino = _copia_pendiente(fuente, nueva)
+            if destino is not None:
+                copias[fuente.sha256] = (destino, datos["bytes"])
         if not nueva:
+            if numero == "27":
+                resultado["compras_historicas_fechas_actualizadas"] = _normalizar_fechas_historicas(
+                    fuente, datos["hojas"], actor=actor, motivo=motivo)
             continue
         resultado["formatos_nuevos"] += 1
         if numero == "27":
@@ -209,4 +293,4 @@ def cargar(fuentes, corte, *, actor, motivo):
             origen.full_clean()
             guardar_con_bitacora(origen, ["nombre", "activo"], actor=actor, motivo=motivo,
                                 accion_crear="origen.institucional_cargado", accion_modificar="origen.modificado")
-    return resultado
+    return resultado, copias.values()

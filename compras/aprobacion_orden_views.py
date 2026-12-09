@@ -57,7 +57,7 @@ def envio(request, pk):
     formulario = forms.FormularioEnvioOrden(request.POST if request.method == "POST" else None, request.FILES or None)
     if request.method == "POST" and formulario.is_valid():
         try:
-            servicios.registrar_envio(orden, actor=request.user, **formulario.cleaned_data)
+            servicios.registrar_envio(orden, actor=request.user, precision_segundos=True, **formulario.cleaned_data)
         except ValidationError as error:
             agregar_errores(formulario, error)
         else:

@@ -16,17 +16,18 @@ class Command(BaseCommand):
         parser.add_argument("--corte", type=Path, required=True)
         parser.add_argument("--actor-id", type=int, required=True)
         parser.add_argument("--motivo", required=True)
-        parser.add_argument("--verificar", action="store_true", help="Valida los archivos sin guardar datos.")
+        parser.add_argument("--verificar", action="store_true", help="Prueba la carga completa y revierte los cambios.")
 
     def handle(self, *args, **options):
         try:
             actor = Usuario.objects.get(pk=options["actor_id"])
             corte = json.loads(options["corte"].read_text(encoding="utf-8"))
             fuentes = preparar(options["directorio"], corte)
-            if options["verificar"]:
-                self.stdout.write(f"Fuentes válidas: {len(fuentes)}; series verificadas: {len(corte['series'])}.")
-                return
-            resultado = cargar(fuentes, corte, actor=actor, motivo=options["motivo"])
+            resultado = cargar(fuentes, corte, actor=actor, motivo=options["motivo"], verificar=options["verificar"])
         except (OSError, ValueError, KeyError, Usuario.DoesNotExist, ValidationError, PermissionDenied) as error:
             raise CommandError(str(error)) from None
-        self.stdout.write(self.style.SUCCESS(json.dumps(resultado, ensure_ascii=False)))
+        if options["verificar"]:
+            mensaje = f"Fuentes válidas: {len(fuentes)}; series verificadas: {len(corte['series'])}."
+        else:
+            mensaje = json.dumps(resultado, ensure_ascii=False)
+        self.stdout.write(self.style.SUCCESS(mensaje))

@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
 
@@ -151,3 +151,39 @@ class AprobacionOrdenTests(DatosOrdenOperativa, TestCase):
             self.assertEqual(list(Path(carpeta).rglob("*.pdf")), antes)
             with self.assertRaises(ValidationError):
                 servicios.registrar_envio(orden, fecha_envio=timezone.now()+timedelta(days=1), actor=self.admin, motivo=MOTIVO)
+
+    def test_evidencia_inmediata_acepta_valor_del_formulario_en_hora_de_bogota(self):
+        emision = datetime(2031, 2, 2, 4, 40, 37, 400000, tzinfo=UTC)
+        ahora = emision + timedelta(microseconds=100000)
+        with timezone.override("America/Bogota"):
+            with patch("django.utils.timezone.now", return_value=emision):
+                orden = self.emitir()
+                self.client.force_login(self.admin)
+            url = reverse("compras:orden_envio", args=[orden.pk])
+            with patch("django.utils.timezone.now", return_value=ahora):
+                respuesta = self.client.get(url)
+                fecha_formulario = "2031-02-01T23:40:37"
+                self.assertContains(respuesta, 'type="datetime-local"')
+                self.assertContains(respuesta, 'step="1"')
+                self.assertContains(respuesta, f'value="{fecha_formulario}"')
+                for fecha_invalida in ("2031-02-01T23:40:36", "2031-02-01T23:40:38"):
+                    with self.subTest(fecha=fecha_invalida):
+                        respuesta = self.client.post(url, {"fecha_envio": fecha_invalida, "motivo": MOTIVO})
+                        self.assertContains(respuesta, "El envío no puede preceder a la emisión ni estar en el futuro.")
+                        self.assertFalse(orden.envios.exists())
+                respuesta = self.client.post(url, {"fecha_envio": fecha_formulario, "motivo": MOTIVO})
+        self.assertRedirects(respuesta, reverse("compras:orden_detalle", args=[orden.pk]))
+        self.assertEqual(orden.envios.get().fecha_envio, emision)
+
+    def test_registrar_evidencia_con_precision_del_instante_para_llamadas_directas(self):
+        emision = datetime(2031, 2, 2, 4, 40, 37, 400000, tzinfo=UTC)
+        with patch("django.utils.timezone.now", return_value=emision):
+            orden = self.emitir()
+        ahora = emision + timedelta(microseconds=100000)
+        with patch("django.utils.timezone.now", return_value=ahora):
+            for fecha_invalida in (emision.replace(microsecond=0), emision-timedelta(microseconds=1),
+                                   ahora+timedelta(microseconds=1)):
+                with self.subTest(fecha=fecha_invalida), self.assertRaises(ValidationError):
+                    servicios.registrar_envio(orden, fecha_envio=fecha_invalida, actor=self.admin, motivo=MOTIVO)
+            envio = servicios.registrar_envio(orden, fecha_envio=ahora, actor=self.admin, motivo=MOTIVO)
+        self.assertEqual(envio.fecha_envio, ahora)

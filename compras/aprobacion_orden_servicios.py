@@ -140,13 +140,16 @@ def documento(orden, solicitud):
         "firmas": [{"usuario_id": f.usuario_id, "usuario": f.usuario_texto, "fecha": f.fecha.isoformat(), "decision": f.decision, "comentario": f.comentario} for f in solicitud.firmas.all()]}
 
 
-def registrar_envio(orden, *, fecha_envio, actor, motivo, archivo=None, corrige_id=None):
+def registrar_envio(orden, *, fecha_envio, actor, motivo, archivo=None, corrige_id=None, precision_segundos=False):
     _exigir_admin(actor)
     _exigir_motivo(motivo)
     with transaccion(archivo) as rutas:
         orden = _bloquear_orden(orden)
         if orden.numero is None or orden.estado not in ("emitida", "recibida_parcial", "recibida_total", "cerrada"):
             raise ValidationError("Solo se registra envío de una orden emitida vigente.")
+        # El formulario recoge solo segundos. En el segundo de emisión, conserve el instante exacto.
+        if precision_segundos and fecha_envio == orden.fecha_emision.replace(microsecond=0):
+            fecha_envio = orden.fecha_emision
         if fecha_envio > timezone.now() or fecha_envio < orden.fecha_emision:
             raise ValidationError("El envío no puede preceder a la emisión ni estar en el futuro.")
         registro = EvidenciaEnvioOrden(orden=orden, fecha_envio=fecha_envio, registrado_por=actor, observacion=motivo.strip(), corrige_id=corrige_id)

@@ -10,11 +10,25 @@ demostración, sus cuentas, proveedores, firmas, recepciones ni aprobaciones.
 Tampoco convierte una fila histórica en una orden emitida nueva. Los textos y
 valores combinados se conservan con su hoja y fila de origen.
 
+El histórico FR-GDS-27 muestra la fecha del comité en `DD/MM/AAAA` cuando Excel
+identifica la celda como fecha mediante su tipo o estilo. Se usa el calendario
+1900 o 1904 del libro y se conserva el valor bruto en las celdas de la fuente.
+Los textos, números sin estilo de fecha y celdas vacías se conservan tal como
+se recibieron. Volver a cargar el mismo original actualiza las fechas de compras
+históricas ya importadas que aún tengan el valor bruto o estén vacías, sin crear
+referencias duplicadas.
+
 ## Carga repetible y trazable
 
-Antes de cargar, respaldar la base con la utilidad del motor. El comando valida
-las seis fuentes y cada celda del corte antes de realizar escrituras. La carga
-de negocio es transaccional; repetir el mismo conjunto no duplica filas.
+Antes de cargar, respalde la base con la utilidad del motor. La opción
+`--verificar` comprueba el actor, el motivo, las seis fuentes, el corte, las
+matrices y su compatibilidad con los datos de la base seleccionada. La prueba
+revierte el trabajo en la base y omite la creación de copias privadas.
+
+La carga real escribe las copias después de validar los datos y antes de
+confirmar la transacción. Si falla una escritura o la transacción, se eliminan
+las copias creadas durante ese intento. Repetir la carga conserva las copias
+válidas y evita duplicar filas.
 
 ```powershell
 python manage.py migrate

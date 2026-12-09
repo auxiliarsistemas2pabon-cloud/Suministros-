@@ -67,7 +67,11 @@ class FormularioRetencion(ConMotivo, forms.ModelForm):
 
 
 class FormularioEnvioOrden(ConMotivo, forms.Form):
-    fecha_envio = forms.DateTimeField(label="Fecha y hora de envío", initial=timezone.now, widget=forms.DateTimeInput(attrs={"type": "datetime-local"}, format="%Y-%m-%dT%H:%M"))
+    fecha_envio = forms.DateTimeField(
+        label="Fecha y hora de envío",
+        initial=timezone.localtime,
+        widget=forms.DateTimeInput(attrs={"type": "datetime-local", "step": "1"}, format="%Y-%m-%dT%H:%M:%S"),
+    )
     archivo = forms.FileField(label="Soporte PDF opcional (máximo 10 MB)", required=False)
     corrige_id = forms.IntegerField(label="ID de evidencia que corrige", min_value=1, required=False)
 
